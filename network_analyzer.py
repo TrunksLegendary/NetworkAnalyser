@@ -15,10 +15,12 @@ import datetime
 import functools
 import html
 import ipaddress
+import re
 import socket
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import psutil
@@ -66,6 +68,9 @@ FLAGGED_PORTS = {
     65535: "Common backdoor port",
 }
 
+# Has to be its own word, otherwise "accelerator" gets flagged as Tor
+TOR_NAME = re.compile(r"(?<![a-z])(tor|onion)(exit|relay|node|project|servers)?(?![a-z])")
+
 
 def is_local_or_private(ip: str) -> bool:
     """Check if an IP address is private, loopback, or link-local."""
@@ -81,14 +86,10 @@ def is_local_or_private(ip: str) -> bool:
 @functools.lru_cache(maxsize=512)
 def resolve_hostname(ip: str) -> str:
     """Best-effort reverse DNS lookup with caching to keep scans fast."""
-    old_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(0.5)
     try:
         return socket.gethostbyaddr(ip)[0]
     except (socket.herror, socket.gaierror, TimeoutError, OSError):
         return ""
-    finally:
-        socket.setdefaulttimeout(old_timeout)
 
 
 def get_process_name(pid: int | None) -> str:
@@ -145,7 +146,7 @@ def evaluate_connection(conn) -> dict:
         if risk == "low":
             risk = "medium"
 
-    if rdns and any(tag in rdns.lower() for tag in ("tor", "onion")):
+    if TOR_NAME.search(rdns.lower()):
         reasons.append(f"Reverse DNS matches Tor node: {rdns}")
         risk = "high"
 
@@ -164,7 +165,15 @@ def evaluate_connection(conn) -> dict:
 
 def scan_connections() -> list[dict]:
     """Gather all active inet connections, apply heuristics, and sort by severity."""
-    results = [evaluate_connection(c) for c in psutil.net_connections(kind="inet")]
+    connections = psutil.net_connections(kind="inet")
+
+    # Look up all the hostnames at once, a slow one can take several seconds
+    remote_ips = {c.raddr.ip for c in connections if c.raddr}
+    public_ips = [ip for ip in remote_ips if not is_local_or_private(ip)]
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        list(pool.map(resolve_hostname, public_ips))
+
+    results = [evaluate_connection(c) for c in connections]
 
     # Flag processes maintaining an unusually high number of external sockets
     external_counts = Counter(
