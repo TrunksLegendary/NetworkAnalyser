@@ -1,156 +1,152 @@
 #!/usr/bin/env python3
 """
 Network Traffic Analyzer
-Scans active connections, flags suspicious activity, and generates an HTML report.
 
-Usage:
-    python network_analyzer.py              # single snapshot + HTML report
-    python network_analyzer.py --monitor    # live updates every 5s (Ctrl+C to stop & save report)
-    python network_analyzer.py --interval 10  # custom refresh interval in seconds
+Inspects active network connections, flags suspicious ports or traffic patterns,
+and exports a searchable HTML report.
+
+Examples:
+    python network_analyzer.py
+    python network_analyzer.py --monitor --interval 10
 """
 
-import psutil
+import argparse
+import datetime
+import functools
+import html
+import ipaddress
 import socket
 import sys
-import os
-import argparse
 import time
-import datetime
-import json
-from collections import defaultdict
+from collections import Counter
+from pathlib import Path
 
-# ── ANSI colors ──────────────────────────────────────────────────────────────
+import psutil
+
+# Enable ANSI escape sequences on Windows terminals
 if sys.platform == "win32":
     import ctypes
-    ctypes.windll.kernel32.SetConsoleMode(
-        ctypes.windll.kernel32.GetStdHandle(-11), 7
-    )
+    kernel32 = ctypes.windll.kernel32
+    kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
 
-RED    = "\033[91m"
+RED = "\033[91m"
 YELLOW = "\033[93m"
-GREEN  = "\033[92m"
-CYAN   = "\033[96m"
-BOLD   = "\033[1m"
-DIM    = "\033[2m"
-RESET  = "\033[0m"
-CLEAR  = "\033[2J\033[H"
+GREEN = "\033[92m"
+CYAN = "\033[96m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+RESET = "\033[0m"
+CLEAR = "\033[2J\033[H"
 
-# ── Suspicious port heuristics ────────────────────────────────────────────────
-KNOWN_SAFE_PORTS = {
+# Common legitimate ports to ignore when flagging privileged outbound traffic
+STANDARD_PORTS = {
     20, 21, 22, 23, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995,
     3306, 5432, 6379, 8080, 8443, 8888, 27017,
-    # macOS/Windows system
-    49152, 49153, 49154, 49155, 49156, 49157,
 }
 
-SUSPICIOUS_PORTS = {
-    31337: "Back Orifice (classic RAT)",
+# Ports frequently associated with malware, RATs, or anonymization networks
+FLAGGED_PORTS = {
     1337:  "Common hacker/malware port",
     4444:  "Metasploit default listener",
     5555:  "Android ADB / common malware",
-    6666:  "IRC / common malware C2",
+    6666:  "IRC / malware C2",
     6667:  "IRC botnet",
     6668:  "IRC botnet",
     6669:  "IRC botnet",
     7777:  "Common RAT",
-    8888:  "Sometimes used by malware",
+    8888:  "Alternative HTTP / occasional malware C2",
     9001:  "Tor relay",
     9050:  "Tor SOCKS proxy",
     9150:  "Tor Browser",
     12345: "NetBus RAT",
     23456: "EvilFTP",
     27374: "SubSeven RAT",
+    31337: "Back Orifice RAT",
     54321: "Back Orifice 2000",
     65535: "Common backdoor port",
 }
 
-SUSPICIOUS_PORT_RANGES = [
-    (1, 1023),   # Privileged ports — unexpected outbound is suspicious
-]
 
-def is_private_ip(ip: str) -> bool:
-    """Return True if IP is RFC1918 / loopback / link-local."""
-    if not ip or ip in ("", "0.0.0.0", "::", "::1"):
+def is_local_or_private(ip: str) -> bool:
+    """Check if an IP address is private, loopback, or link-local."""
+    if not ip:
         return True
-    parts = ip.split(".")
-    if len(parts) != 4:
-        return ip.startswith("fe80") or ip == "::1"
     try:
-        a, b = int(parts[0]), int(parts[1])
-        return (a == 10 or a == 127 or
-                (a == 172 and 16 <= b <= 31) or
-                (a == 192 and b == 168) or
-                (a == 169 and b == 254))
+        addr = ipaddress.ip_address(ip)
+        return addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_unspecified
     except ValueError:
         return False
 
-def reverse_dns(ip: str, timeout: float = 0.5) -> str:
-    """Best-effort reverse DNS lookup."""
-    try:
-        socket.setdefaulttimeout(timeout)
-        return socket.gethostbyaddr(ip)[0]
-    except Exception:
-        return ""
 
-def get_process_name(pid) -> str:
+@functools.lru_cache(maxsize=512)
+def resolve_hostname(ip: str) -> str:
+    """Best-effort reverse DNS lookup with caching to keep scans fast."""
+    old_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(0.5)
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except (socket.herror, socket.gaierror, TimeoutError, OSError):
+        return ""
+    finally:
+        socket.setdefaulttimeout(old_timeout)
+
+
+def get_process_name(pid: int | None) -> str:
     if pid is None:
         return "unknown"
     try:
-        p = psutil.Process(pid)
-        return p.name()
+        return psutil.Process(pid).name()
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return f"pid:{pid}"
 
-def classify_connection(conn) -> dict:
-    """Return risk level and reasons for a connection."""
-    reasons = []
-    risk = "low"
 
+def evaluate_connection(conn) -> dict:
+    """Analyze a single socket connection and assign a risk level."""
     laddr = conn.laddr
-    raddr = conn.raddr if conn.raddr else None
-    status = conn.status
-    pid = conn.pid
+    raddr = conn.raddr or None
+    proc = get_process_name(conn.pid)
 
-    proc = get_process_name(pid)
+    local_port = laddr.port if laddr else None
     remote_ip = raddr.ip if raddr else None
     remote_port = raddr.port if raddr else None
-    local_port = laddr.port if laddr else None
 
-    # Only analyze ESTABLISHED outbound connections with a remote address
     if not raddr:
-        return {"risk": "info", "reasons": [], "proc": proc,
-                "remote_ip": None, "remote_port": None, "local_port": local_port,
-                "status": status, "pid": pid, "rdns": ""}
+        return {
+            "risk": "info",
+            "reasons": [],
+            "proc": proc,
+            "remote_ip": None,
+            "remote_port": None,
+            "local_port": local_port,
+            "status": conn.status,
+            "pid": conn.pid,
+            "rdns": "",
+        }
 
-    rdns = reverse_dns(remote_ip) if not is_private_ip(remote_ip) else ""
+    reasons = []
+    risk = "low"
+    rdns = "" if is_local_or_private(remote_ip) else resolve_hostname(remote_ip)
 
-    # Check known bad ports
-    if remote_port in SUSPICIOUS_PORTS:
-        reasons.append(f"Port {remote_port}: {SUSPICIOUS_PORTS[remote_port]}")
+    if remote_port in FLAGGED_PORTS:
+        reasons.append(f"Remote port {remote_port}: {FLAGGED_PORTS[remote_port]}")
         risk = "high"
 
-    if local_port in SUSPICIOUS_PORTS:
-        reasons.append(f"Local port {local_port}: {SUSPICIOUS_PORTS[local_port]}")
+    if local_port in FLAGGED_PORTS:
+        reasons.append(f"Local port {local_port}: {FLAGGED_PORTS[local_port]}")
         risk = "high"
 
-    # High-volume connections per process
-    # (handled in aggregate later)
-
-    # Privileged outbound ports (1–1023) that aren't standard services
-    if remote_port and remote_port < 1024 and remote_port not in KNOWN_SAFE_PORTS:
-        reasons.append(f"Outbound to privileged port {remote_port}")
+    if remote_port and remote_port < 1024 and remote_port not in STANDARD_PORTS:
+        reasons.append(f"Outbound to non-standard privileged port {remote_port}")
         if risk != "high":
             risk = "medium"
 
-    # Very high ephemeral ports sometimes used by malware
     if remote_port and remote_port > 60000:
-        reasons.append(f"Very high remote port {remote_port}")
+        reasons.append(f"High ephemeral remote port ({remote_port})")
         if risk == "low":
             risk = "medium"
 
-    # Tor nodes
-    if rdns and ("tor" in rdns.lower() or "onion" in rdns.lower()):
-        reasons.append(f"Reverse DNS suggests Tor: {rdns}")
+    if rdns and any(tag in rdns.lower() for tag in ("tor", "onion")):
+        reasons.append(f"Reverse DNS matches Tor node: {rdns}")
         risk = "high"
 
     return {
@@ -160,218 +156,126 @@ def classify_connection(conn) -> dict:
         "remote_ip": remote_ip,
         "remote_port": remote_port,
         "local_port": local_port,
-        "status": status,
-        "pid": pid,
+        "status": conn.status,
+        "pid": conn.pid,
         "rdns": rdns,
     }
 
-def scan() -> list:
-    """Scan all network connections and classify them."""
-    conns = psutil.net_connections(kind="inet")
-    results = []
-    for c in conns:
-        r = classify_connection(c)
-        results.append(r)
 
-    # Aggregate: flag processes with many outbound connections
-    proc_counts = defaultdict(int)
-    for r in results:
-        if r["remote_ip"] and not is_private_ip(r["remote_ip"] or ""):
-            proc_counts[r["proc"]] += 1
+def scan_connections() -> list[dict]:
+    """Gather all active inet connections, apply heuristics, and sort by severity."""
+    results = [evaluate_connection(c) for c in psutil.net_connections(kind="inet")]
+
+    # Flag processes maintaining an unusually high number of external sockets
+    external_counts = Counter(
+        r["proc"] for r in results
+        if r["remote_ip"] and not is_local_or_private(r["remote_ip"])
+    )
 
     for r in results:
-        if proc_counts.get(r["proc"], 0) > 20:
-            r["reasons"].append(f"Process has {proc_counts[r['proc']]} external connections (possible C2 beaconing)")
+        count = external_counts[r["proc"]]
+        if count > 20:
+            r["reasons"].append(f"High external connection volume ({count} sockets)")
             if r["risk"] == "low":
                 r["risk"] = "medium"
 
-    # Sort: high → medium → low → info
-    order = {"high": 0, "medium": 1, "low": 2, "info": 3}
-    results.sort(key=lambda x: order.get(x["risk"], 4))
+    severity_rank = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    results.sort(key=lambda item: severity_rank.get(item["risk"], 4))
     return results
 
-def risk_color(risk: str) -> str:
-    return {
-        "high":   RED + BOLD,
-        "medium": YELLOW,
-        "low":    GREEN,
-        "info":   DIM,
-    }.get(risk, RESET)
 
-def print_terminal(results: list, ts: str):
-    """Render results to the terminal."""
-    high   = [r for r in results if r["risk"] == "high"]
-    medium = [r for r in results if r["risk"] == "medium"]
-    low    = [r for r in results if r["risk"] == "low"]
-    info   = [r for r in results if r["risk"] == "info"]
+def print_summary(results: list[dict], timestamp: str) -> None:
+    """Print a clean breakdown of active connections to stdout."""
+    active = [r for r in results if r["remote_ip"]]
+    high = [r for r in active if r["risk"] == "high"]
+    medium = [r for r in active if r["risk"] == "medium"]
+    low = [r for r in active if r["risk"] == "low"]
 
-    total = len([r for r in results if r["remote_ip"]])
+    print(f"\n{BOLD}{CYAN}Network Traffic Snapshot — {timestamp}{RESET}")
+    print("-" * 60)
+    print(
+        f"Active: {BOLD}{len(active)}{RESET}  |  "
+        f"{RED}{BOLD}High: {len(high)}{RESET}  |  "
+        f"{YELLOW}Medium: {len(medium)}{RESET}  |  "
+        f"{GREEN}Low: {len(low)}{RESET}\n"
+    )
 
-    print(f"\n{BOLD}{CYAN}╔══════════════════════════════════════════════════════════╗{RESET}")
-    print(f"{BOLD}{CYAN}║          Network Traffic Analyzer  —  {ts:<19}║{RESET}")
-    print(f"{BOLD}{CYAN}╚══════════════════════════════════════════════════════════╝{RESET}\n")
-
-    print(f"  Total active connections : {BOLD}{total}{RESET}")
-    print(f"  {RED+BOLD}High risk   : {len(high)}{RESET}   "
-          f"{YELLOW}Medium risk : {len(medium)}{RESET}   "
-          f"{GREEN}Low risk    : {len(low)}{RESET}\n")
-
-    def print_section(label, color, items, show_if_empty=False):
-        if not items and not show_if_empty:
+    def render_group(title: str, color: str, items: list[dict], always_show: bool = False):
+        if not items and not always_show:
             return
-        print(f"{color}{BOLD}── {label} ({'none' if not items else len(items)}) ──{RESET}")
+        print(f"{color}{BOLD}[{title}] ({len(items)}){RESET}")
         if not items:
-            print(f"  {DIM}No connections in this category.{RESET}\n")
+            print(f"  {DIM}None detected.{RESET}\n")
             return
-        for r in items:
-            proc = r["proc"][:25].ljust(25)
-            rip  = (r["remote_ip"] or "").ljust(17)
-            rport = str(r["remote_port"] or "").rjust(5)
-            rdns = f" ({r['rdns']})" if r["rdns"] else ""
-            print(f"  {color}{proc}{RESET}  {rip}:{rport}{DIM}{rdns}{RESET}")
-            for reason in r["reasons"]:
-                print(f"    {YELLOW}⚠ {reason}{RESET}")
+        for item in items:
+            proc = item["proc"][:24].ljust(24)
+            target = f"{item['remote_ip']}:{item['remote_port']}".ljust(22)
+            host = f" ({item['rdns']})" if item["rdns"] else ""
+            print(f"  {color}{proc}{RESET} {target}{DIM}{host}{RESET}")
+            for reason in item["reasons"]:
+                print(f"    {YELLOW}-> {reason}{RESET}")
         print()
 
-    print_section("HIGH RISK", RED, high, show_if_empty=True)
-    print_section("MEDIUM RISK", YELLOW, medium)
-    print_section("LOW RISK (sample)", GREEN, low[:10])
+    render_group("HIGH RISK", RED, high, always_show=True)
+    render_group("MEDIUM RISK", YELLOW, medium)
+    render_group("LOW RISK", GREEN, low[:10])
+
     if len(low) > 10:
-        print(f"  {DIM}... and {len(low)-10} more low-risk connections (see HTML report){RESET}\n")
+        print(f"  {DIM}... {len(low) - 10} additional low-risk connections omitted (see HTML report){RESET}\n")
 
-def generate_html(results: list, ts: str, out_path: str):
-    """Write a self-contained HTML report."""
-    risk_counts = defaultdict(int)
-    for r in results:
-        risk_counts[r["risk"]] += 1
 
-    rows = []
-    for r in results:
-        if not r["remote_ip"]:
-            continue
-        color = {"high": "#ff4c4c", "medium": "#f0a500", "low": "#4caf50", "info": "#888"}.get(r["risk"], "#888")
-        badge = f'<span style="background:{color};color:#fff;padding:2px 8px;border-radius:4px;font-size:0.8em">{r["risk"].upper()}</span>'
-        reasons_html = "".join(f'<li style="color:{color}">{x}</li>' for x in r["reasons"]) or "<li style='color:#888'>None detected</li>"
-        rdns = f'<br><small style="color:#aaa">{r["rdns"]}</small>' if r["rdns"] else ""
-        rows.append(f"""
+def write_html_report(results: list[dict], timestamp: str, output_path: Path) -> None:
+    """Generate a standalone HTML report of all connections with remote endpoints."""
+    active = [r for r in results if r["remote_ip"]]
+    counts = Counter(r["risk"] for r in active)
+
+    badge_colors = {
+        "high": "#ef4444",
+        "medium": "#f59e0b",
+        "low": "#10b981",
+        "info": "#64748b",
+    }
+
+    table_rows = []
+    for r in active:
+        color = badge_colors.get(r["risk"], "#64748b")
+        badge = f'<span class="badge" style="background:{color}">{r["risk"].upper()}</span>'
+        
+        if r["reasons"]:
+            reasons_list = "".join(f'<li style="color:{color}">{html.escape(reason)}</li>' for reason in r["reasons"])
+        else:
+            reasons_list = '<li class="muted">No anomalies</li>'
+
+        rdns_html = f'<div class="rdns">{html.escape(r["rdns"])}</div>' if r["rdns"] else ""
+
+        table_rows.append(f"""
         <tr>
-          <td>{badge}</td>
-          <td>{r["proc"]}</td>
-          <td>{r["remote_ip"]}{rdns}</td>
-          <td>{r["remote_port"] or ''}</td>
-          <td>{r["local_port"] or ''}</td>
-          <td>{r["status"]}</td>
-          <td><ul style="margin:0;padding-left:16px">{reasons_html}</ul></td>
+            <td>{badge}</td>
+            <td><strong>{html.escape(r["proc"])}</strong></td>
+            <td>{html.escape(r["remote_ip"])}{rdns_html}</td>
+            <td>{r["remote_port"] or ""}</td>
+            <td>{r["local_port"] or ""}</td>
+            <td>{html.escape(r["status"])}</td>
+            <td><ul>{reasons_list}</ul></td>
         </tr>""")
 
-    html = f"""<!DOCTYPE html>
+    document = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Network Analysis Report — {ts}</title>
+<title>Network Traffic Report — {timestamp}</title>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{ font-family: 'Segoe UI', system-ui, sans-serif; background:#0f1117; color:#e2e8f0; padding:24px; }}
-  h1 {{ font-size:1.6rem; margin-bottom:4px; color:#7dd3fc; }}
-  .subtitle {{ color:#64748b; font-size:0.9rem; margin-bottom:24px; }}
-  .stats {{ display:flex; gap:16px; margin-bottom:24px; flex-wrap:wrap; }}
-  .stat-card {{ background:#1e2333; border-radius:8px; padding:16px 24px; flex:1; min-width:120px; }}
-  .stat-card .val {{ font-size:2rem; font-weight:700; }}
-  .stat-card .lbl {{ font-size:0.8rem; color:#94a3b8; text-transform:uppercase; letter-spacing:.05em; }}
-  table {{ width:100%; border-collapse:collapse; background:#1e2333; border-radius:8px; overflow:hidden; }}
-  th {{ background:#2d3748; padding:10px 12px; text-align:left; font-size:0.8rem; text-transform:uppercase;
-        letter-spacing:.05em; color:#94a3b8; }}
-  td {{ padding:10px 12px; border-bottom:1px solid #2d3748; font-size:0.85rem; vertical-align:top; }}
-  tr:last-child td {{ border-bottom:none; }}
-  tr:hover td {{ background:#263044; }}
-  input {{ background:#1e2333; border:1px solid #2d3748; color:#e2e8f0; padding:8px 12px;
-           border-radius:6px; margin-bottom:16px; width:320px; font-size:0.9rem; }}
-</style>
-</head>
-<body>
-<h1>🔍 Network Traffic Analysis</h1>
-<div class="subtitle">Generated: {ts}</div>
-
-<div class="stats">
-  <div class="stat-card">
-    <div class="val" style="color:#ff4c4c">{risk_counts['high']}</div>
-    <div class="lbl">High Risk</div>
-  </div>
-  <div class="stat-card">
-    <div class="val" style="color:#f0a500">{risk_counts['medium']}</div>
-    <div class="lbl">Medium Risk</div>
-  </div>
-  <div class="stat-card">
-    <div class="val" style="color:#4caf50">{risk_counts['low']}</div>
-    <div class="lbl">Low Risk</div>
-  </div>
-  <div class="stat-card">
-    <div class="val" style="color:#7dd3fc">{sum(risk_counts.values())}</div>
-    <div class="lbl">Total Connections</div>
-  </div>
-</div>
-
-<input type="text" id="filter" placeholder="Filter by process, IP, port…" oninput="filterTable()" />
-
-<table id="results-table">
-  <thead>
-    <tr>
-      <th>Risk</th><th>Process</th><th>Remote IP</th>
-      <th>Remote Port</th><th>Local Port</th><th>Status</th><th>Findings</th>
-    </tr>
-  </thead>
-  <tbody>
-    {''.join(rows)}
-  </tbody>
-</table>
-
-<script>
-function filterTable() {{
-  const q = document.getElementById('filter').value.toLowerCase();
-  const rows = document.querySelectorAll('#results-table tbody tr');
-  rows.forEach(r => {{
-    r.style.display = r.textContent.toLowerCase().includes(q) ? '' : 'none';
-  }});
-}}
-</script>
-</body>
-</html>"""
-
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
-
-def main():
-    parser = argparse.ArgumentParser(description="Network Traffic Analyzer")
-    parser.add_argument("--monitor", action="store_true", help="Live mode (refreshes every --interval seconds)")
-    parser.add_argument("--interval", type=int, default=5, help="Refresh interval in seconds (monitor mode)")
-    parser.add_argument("--output", default="network_report.html", help="HTML report filename")
-    args = parser.parse_args()
-
-    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), args.output)
-    results = []
-
-    if args.monitor:
-        print(f"{CYAN}Starting live monitor (Ctrl+C to stop and save report)…{RESET}")
-        try:
-            while True:
-                ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                results = scan()
-                print(CLEAR, end="")
-                print_terminal(results, ts)
-                print(f"{DIM}  Refreshing in {args.interval}s — Ctrl+C to stop{RESET}")
-                time.sleep(args.interval)
-        except KeyboardInterrupt:
-            print(f"\n\n{CYAN}Saving report…{RESET}")
-    else:
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        print(f"{CYAN}Scanning connections…{RESET}")
-        results = scan()
-        print_terminal(results, ts)
-
-    if results:
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        generate_html(results, ts, out_path)
-        print(f"\n{GREEN}✔ HTML report saved → {out_path}{RESET}\n")
-
-if __name__ == "__main__":
-    main()
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #e2e8f0; padding: 28px; }}
+  h1 {{ font-size: 1.5rem; color: #38bdf8; margin-bottom: 4px; }}
+  .meta {{ color: #94a3b8; font-size: 0.875rem; margin-bottom: 24px; }}
+  .summary {{ display: flex; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }}
+  .card {{ background: #1e293b; border-radius: 8px; padding: 16px 20px; flex: 1; min-width: 140px; border: 1px solid #334155; }}
+  .card .num {{ font-size: 1.875rem; font-weight: 700; }}
+  .card .label {{ font-size: 0.75rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; margin-top: 4px; }}
+  #search {{ background: #1e293b; border: 1px solid #334155; color: #f8fafc; padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; width: 340px; font-size: 0.9rem; }}
+  #search:focus {{ outline: none; border-color: #38bdf8; }}
+  table {{ width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; }}
+  th {{ background: #0f172a; padding: 12px; text-align: left; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; border-bottom: 1px solid #334155; }}
+  td {{ padding: 12px; border-bottom: 1px solid #334155; font-size: 0.875rem; vertical-align: top; }}
+  tr:hover td {{ background: #263349; }}
