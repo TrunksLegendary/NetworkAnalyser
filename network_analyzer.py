@@ -279,3 +279,84 @@ def write_html_report(results: list[dict], timestamp: str, output_path: Path) ->
   th {{ background: #0f172a; padding: 12px; text-align: left; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; border-bottom: 1px solid #334155; }}
   td {{ padding: 12px; border-bottom: 1px solid #334155; font-size: 0.875rem; vertical-align: top; }}
   tr:hover td {{ background: #263349; }}
+  tr:last-child td {{ border-bottom: none; }}
+  td ul {{ padding-left: 16px; }}
+  .badge {{ color: #fff; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; }}
+  .rdns {{ color: #94a3b8; font-size: 0.8rem; }}
+  .muted {{ color: #64748b; }}
+</style>
+</head>
+<body>
+<h1>Network Traffic Report</h1>
+<div class="meta">Generated {timestamp}</div>
+
+<div class="summary">
+  <div class="card"><div class="num" style="color:#ef4444">{counts["high"]}</div><div class="label">High risk</div></div>
+  <div class="card"><div class="num" style="color:#f59e0b">{counts["medium"]}</div><div class="label">Medium risk</div></div>
+  <div class="card"><div class="num" style="color:#10b981">{counts["low"]}</div><div class="label">Low risk</div></div>
+  <div class="card"><div class="num" style="color:#38bdf8">{len(active)}</div><div class="label">Connections</div></div>
+</div>
+
+<input type="text" id="search" placeholder="Filter by process, IP, port...">
+
+<table>
+  <thead>
+    <tr>
+      <th>Risk</th><th>Process</th><th>Remote IP</th><th>Remote Port</th>
+      <th>Local Port</th><th>Status</th><th>Findings</th>
+    </tr>
+  </thead>
+  <tbody>{"".join(table_rows)}
+  </tbody>
+</table>
+
+<script>
+document.getElementById('search').addEventListener('input', e => {{
+  const q = e.target.value.toLowerCase();
+  document.querySelectorAll('tbody tr').forEach(row => {{
+    row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+  }});
+}});
+</script>
+</body>
+</html>"""
+
+    output_path.write_text(document, encoding="utf-8")
+
+
+def now() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Network Traffic Analyzer")
+    parser.add_argument("--monitor", action="store_true", help="keep scanning until Ctrl+C")
+    parser.add_argument("--interval", type=int, default=5, help="seconds between scans in monitor mode")
+    parser.add_argument("--output", default="network_report.html", help="report filename")
+    args = parser.parse_args()
+
+    results = []
+    if args.monitor:
+        try:
+            while True:
+                results = scan_connections()
+                print(CLEAR, end="")
+                print_summary(results, now())
+                print(f"{DIM}Refreshing every {args.interval}s, Ctrl+C to stop{RESET}")
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            print("\nStopped.")
+    else:
+        print("Scanning connections...")
+        results = scan_connections()
+        print_summary(results, now())
+
+    if results:
+        # the report goes next to the script unless --output is a full path
+        report = Path(__file__).resolve().parent / args.output
+        write_html_report(results, now(), report)
+        print(f"{GREEN}Report saved to {report}{RESET}")
+
+
+if __name__ == "__main__":
+    main()
